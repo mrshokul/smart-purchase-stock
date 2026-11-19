@@ -625,7 +625,7 @@ function compute(targetM,growthPct){
   // union of product codes across sales/stock/po
   const codes=new Set([...Object.keys(store.sales),...Object.keys(store.stock||{}),...Object.keys(store.po)]);
 
-  const res={reorder:[],dead:[],stuck:[],review:[],anomaly:[],sellthru:[],discontinued:[],focus:[],stuckValue:0};
+  const res={reorder:[],dead:[],stuck:[],review:[],anomaly:[],sellthru:[],discontinued:[],focus:[],newSlow:[],stuckValue:0};
 
   codes.forEach(code=>{
     const sa=store.sales[code], st=store.stock?store.stock[code]:null, po=store.po[code];
@@ -713,6 +713,23 @@ function compute(targetM,growthPct){
       const val=qty*cost; res.stuck.push({...base,value:val}); res.stuckValue+=val;
     }
 
+    // ---- สินค้าใหม่ที่ขายไม่ออก: นำเข้าครั้งแรกภายใน 12 เดือน, ผ่านไป >=3 เดือน, ยอดขายตั้งแต่นำเข้า = 0, ยังมีของ ----
+    if(po&&po.byMonth&&qty>0){
+      const pk=Object.keys(po.byMonth).filter(k=>k!=="unknown").sort();
+      if(pk.length){
+        const first=pk[0];
+        const [fy,fm]=first.split("-").map(Number);
+        const now=new Date();
+        const sinceFirst=(now.getFullYear()-fy)*12+((now.getMonth()+1)-fm);
+        let soldBefore=0, soldSince=0;
+        Object.keys(byMonth).forEach(k=>{ if(k<first) soldBefore+=byMonth[k]; else soldSince+=byMonth[k]; });
+        if(soldBefore===0 && sinceFirst>=NEW_MIN_MONTHS && sinceFirst<=NEW_WINDOW_MONTHS && soldSince===0){
+          res.newSlow.push({...base, firstImport:first, monthsSinceFirst:sinceFirst, firstImportQty:po.byMonth[first],
+            value:qty*cost});
+        }
+      }
+    }
+
     // ---- สินค้าเลิกจำหน่าย (ตัดออกจากการแนะนำสั่งซื้อ) ----
     const di=discInfo(code);
     if(di.disc){
@@ -743,6 +760,7 @@ function compute(targetM,growthPct){
   res.sellthru.sort((a,b)=>a.pctSold-b.pctSold);   // แย่สุด (ขายไม่ออก) ขึ้นก่อน
   res.discontinued.sort((a,b)=>(b.monthsSinceImport||0)-(a.monthsSinceImport||0));
   res.focus.sort((a,b)=>b.avgTargetSales-a.avgTargetSales);
+  res.newSlow.sort((a,b)=>b.value-a.value);
   return res;
 }
 
@@ -779,6 +797,7 @@ function render(res,best){
     <div class="kpi blue"><div class="l">📋 รอพิจารณา / ข้อมูลไม่ครบ</div><div class="n">${fmt(res.review.length)}</div></div>
     <div class="kpi red"><div class="l">📦 นำเข้าแล้วขายไม่ออก (&lt;30%)</div><div class="n">${fmt(res.sellthru.filter(x=>x.pctSold<0.3).length)}</div></div>
     <div class="kpi amber"><div class="l">🚫 อาจเลิกจำหน่าย</div><div class="n">${fmt(res.discontinued.length)}</div></div>
+    <div class="kpi purple"><div class="l">🆕 สินค้าใหม่ขายไม่ออก (3 เดือน)</div><div class="n">${fmt(res.newSlow.length)}</div></div>
     <div class="kpi"><div class="l">🔴 ข้อมูลผิดปกติ</div><div class="n">${fmt(res.anomaly.length)}</div></div>`;
   // tabs
   const tmName=THMONTHS[+document.getElementById("targetMonth").value]||"";
@@ -791,6 +810,7 @@ function render(res,best){
     ["dead","⚠️ Dead Stock",res.dead.length],
     ["stuck","🕓 เงินจม",res.stuck.length],
     ["review","📋 รอพิจารณา",res.review.length],
+    ["newSlow","🆕 สินค้าใหม่ขายไม่ออก",res.newSlow.length],
     ["discontinued","🚫 อาจเลิกจำหน่าย",res.discontinued.length],
     ["anomaly","🔴 ผิดปกติ",res.anomaly.length],
   ];
@@ -883,6 +903,13 @@ function renderTable(res,best){
     html=tableHTML(["รหัส","ชื่อสินค้า","คงเหลือ","เหตุผล"],flt(res.review),r=>
       `<tr data-code="${r.code}"><td>${r.code}</td><td>${r.name}</td><td class="num">${r.qty==null?'-':fmt(r.qty)}</td>
        <td><span class="pill review">${r.reason}</span></td></tr>`);
+  } else if(currentTab==="newSlow"){
+    html=`<div class="note" style="margin-bottom:8px">สินค้าที่ <b>นำเข้าครั้งแรกภายใน ${NEW_WINDOW_MONTHS} เดือน</b> (ไม่เคยขายมาก่อน) · ผ่านไปแล้ว <b>≥ ${NEW_MIN_MONTHS} เดือน</b> แต่ <b>ยังขายไม่ได้เลย</b> และยังมีของค้าง · เรียงตามมูลค่าที่จม · ควรพิจารณาจัดโปร/ย้ายจุดวาง/หยุดสั่งเพิ่ม</div>`+
+    tableHTML(["รหัส","ชื่อสินค้า","ผู้ขาย","นำเข้าครั้งแรก","จำนวนที่นำเข้า","ผ่านมา(เดือน)","คงเหลือ","มูลค่าจม"],flt(res.newSlow),r=>
+      `<tr data-code="${r.code}"><td>${r.code}</td><td>${r.name}</td><td class="muted">${r.vendor||"—"}</td>
+       <td>${monthLabel(r.firstImport)}</td><td class="num">${fmt(r.firstImportQty)}</td>
+       <td class="num">${r.monthsSinceFirst}</td><td class="num">${fmt(r.qty)}</td>
+       <td class="num" style="color:var(--amber)">${money(r.value)}</td></tr>`);
   } else if(currentTab==="discontinued"){
     html=`<div class="note" style="margin-bottom:8px">สินค้าที่ <b>อาจเลิกจำหน่าย</b> — ถูกตัดออกจาก "ควรสั่งซื้อ" และ Popup เตือนแล้ว · 🟡 = ระบบสงสัย (ไม่นำเข้าเกิน ${DISC_MONTHS} เดือน ให้คนยืนยัน) · 🔴 = ทำเครื่องหมายเลิกขายเอง · คลิกแถวเพื่อดู/ยกเลิกเครื่องหมาย</div>`+
     tableHTML(["รหัส","ชื่อสินค้า","คงเหลือ","นำเข้าล่าสุด","ไม่นำเข้า(เดือน)","มูลค่าคงเหลือ","สถานะ"],flt(res.discontinued),r=>
@@ -1087,6 +1114,9 @@ function exportExcel(res,best){
     นำเข้าล่าสุด:r.lastImport?monthLabel(r.lastImport):"",ไม่นำเข้ากี่เดือน:r.monthsSinceImport==null?"":r.monthsSinceImport,
     มูลค่าคงเหลือ:+((r.qty||0)*(r.cost||0)).toFixed(0),สถานะ:r.manual?"เลิกขาย (ยืนยันแล้ว)":"อาจเลิก - รอยืนยัน"}));
   XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(s9),"อาจเลิกจำหน่าย");
+  const s10=res.newSlow.map(r=>({รหัส:r.code,ชื่อสินค้า:r.name,ผู้ขาย:r.vendor||"",นำเข้าครั้งแรก:monthLabel(r.firstImport),
+    จำนวนที่นำเข้า:r.firstImportQty,ผ่านมากี่เดือน:r.monthsSinceFirst,คงเหลือ:r.qty,มูลค่าจม:+r.value.toFixed(0)}));
+  XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(s10),"สินค้าใหม่ขายไม่ออก");
   const d=new Date();
   XLSX.writeFile(wb,`ผลวิเคราะห์จัดซื้อ_${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}.xlsx`);
 }
@@ -1177,6 +1207,8 @@ function deriveFromDB(){
 
 /* ---------- สินค้าเลิกจำหน่าย ---------- */
 const DISC_MONTHS=12;   // ไม่มี PO เกินกี่เดือน = น่าจะเลิกจำหน่าย
+const NEW_MIN_MONTHS=3;      // สินค้าใหม่: ผ่านไปอย่างน้อยกี่เดือนหลังนำเข้าครั้งแรก
+const NEW_WINDOW_MONTHS=12;  // สินค้าใหม่: นำเข้าครั้งแรกภายในกี่เดือนที่ผ่านมา
 function monthsSinceLastPO(code){
   const po=store.po[code]; if(!po||!po.byMonth) return null;
   const keys=Object.keys(po.byMonth).filter(k=>k!=="unknown").sort();
