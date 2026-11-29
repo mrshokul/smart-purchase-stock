@@ -232,6 +232,14 @@ export_purchase_2025_07.xlsx     ← PO</div>
     <div class="note">ข้อมูลถูกจำไว้ในเบราว์เซอร์เครื่องนี้ และเก็บใน Google Drive ของคุณเมื่อเชื่อมบัญชี · ถ้าจะย้ายเครื่องหรือกลัวแคชถูกล้าง ให้กด "สำรองเป็นไฟล์" เก็บไว้</div>
   </div>
 
+  <!-- รวมรหัสแพ็ค -->
+  <div class="card">
+    <h2>🔗 รวมรหัสแพ็ค/ลังกับหน่วยย่อย</h2>
+    <input class="search" id="packSearch" placeholder="🔍 ค้นหารหัส/ชื่อสินค้า...">
+    <div id="packArea"></div>
+    <div class="note">ระบบรวมให้เมื่อสัดส่วนสต็อกตรง และราคาทุนหรือจำนวนในชื่อยืนยัน · ทุกหน้าคำนวณเป็นหน่วยย่อย · ข้อมูลต้นฉบับไม่ถูกแก้ ยกเลิกได้</div>
+  </div>
+
   <!-- Google Drive sync -->
   <div class="card">
     <h2>☁️ ซิงก์ข้อมูลกับ Google Drive (เปิดใช้เครื่องไหนก็ได้)</h2>
@@ -327,12 +335,12 @@ let lastResult=null;
    DB.po[code]    = {n:ชื่อ, co:ทุน, m:{'YYYY-MM':จำนวนที่นำเข้า}}
    DB.poDocs[po_code] = 'YYYY-MM'   ← กันนับซ้ำเมื่ออัปไฟล์ PO ใบเดิมอีกรอบ */
 const LS_KEY="smartstock_db_v1";
-let DB={sales:{},po:{},poDocs:{},disc:[],savedAt:0};
+let DB={sales:{},po:{},poDocs:{},disc:[],packs:{},packNo:{},savedAt:0};
 let DISC=new Set();                         // รหัสสินค้าที่ทำเครื่องหมาย "เลิกขาย" เอง
 /* เก็บใน IndexedDB (จุได้มากกว่า localStorage มาก) · localStorage ใช้แค่ย้ายข้อมูลเดิมครั้งแรก */
 const IDB_NAME="smartstock", IDB_STORE="kv";
 let dbReady=false, pendingSaves=0, saveError="";
-function normDB(d){ return {sales:d.sales||{},po:d.po||{},poDocs:d.poDocs||{},disc:d.disc||[],savedAt:d.savedAt||0}; }
+function normDB(d){ return {sales:d.sales||{},po:d.po||{},poDocs:d.poDocs||{},disc:d.disc||[],packs:d.packs||{},packNo:d.packNo||{},savedAt:d.savedAt||0}; }
 let idbPromise=null;
 function idbOpen(){
   if(!idbPromise) idbPromise=new Promise((res,rej)=>{
@@ -489,7 +497,7 @@ async function driveSyncOnConnect(){
   if(remote && (remote.sales||remote.po)){
     const rAt=remote.savedAt||0, lAt=DB.savedAt||0;
     if(!localHasData() || rAt>lAt){
-      DB={sales:remote.sales||{},po:remote.po||{},poDocs:remote.poDocs||{},disc:remote.disc||[],savedAt:remote.savedAt||Date.now()};
+      DB=normDB(remote);
       await persistDB();
       deriveFromDB(); renderVault(); refreshMonthPickers(); updateSummary(); runProdSearch();
       gLastSync=Date.now(); updateDriveStatus("on","โหลดข้อมูลจาก Drive แล้ว");
@@ -528,7 +536,7 @@ async function drivePullNow(){
     await driveFindFile();
     const remote=await driveDownload();
     if(remote && (remote.sales||remote.po)){
-      DB={sales:remote.sales||{},po:remote.po||{},poDocs:remote.poDocs||{},disc:remote.disc||[],savedAt:remote.savedAt||Date.now()};
+      DB=normDB(remote);
       await persistDB();
       deriveFromDB(); renderVault(); refreshMonthPickers(); updateSummary(); runProdSearch();
       gLastSync=Date.now(); updateDriveStatus("on","ดึงข้อมูลจาก Drive แล้ว");
@@ -624,7 +632,7 @@ function mergeSales(rows,key){
 }
 function ingestStock(rows){
   // header: Product code, Product name, Product subname, Category, Quantity, Unit, ... Cost, Price, Notify...
-  store.stock={};
+  store.stock={}; store.rawStock=store.stock;
   let count=0;
   for(let i=1;i<rows.length;i++){
     const r=rows[i]; const code=norm(r[0]); if(!code) continue;
@@ -684,14 +692,13 @@ function mergePO(rows){
 
 /* ผู้ขายหลักของสินค้า = เจ้าที่ซื้อล่าสุด (ถ้าเดือนเท่ากันใช้เจ้าที่ซื้อเยอะกว่า) */
 function primaryVendor(code){
-  const p=DB.po[code];
-  if(!p||!p.vs) return "";
   let best=null;
-  Object.keys(p.vs).forEach(name=>{
-    const cur=p.vs[name];
-    if(!best){ best={name,...cur}; return; }
-    const a=cur.l||"", b=best.l||"";
-    if(a>b || (a===b && cur.q>best.q)) best={name,...cur};
+  packMembers(code).forEach(mem=>{
+    const vs=(DB.po[mem.code]||{}).vs||{};
+    Object.keys(vs).forEach(name=>{
+      const cur={name,l:vs[name].l||"",q:vs[name].q*mem.f};
+      if(!best||cur.l>best.l||(cur.l===best.l&&cur.q>best.q)) best=cur;
+    });
   });
   return best?best.name:"";
 }
@@ -700,6 +707,112 @@ function allSalesMonths(){
   const set=new Set();
   Object.values(store.sales).forEach(s=>Object.keys(s.byMonth).forEach(k=>set.add(k)));
   return [...set].sort();
+}
+
+/* ============ รวมรหัสแพ็ค/ลังเข้ากับหน่วยย่อย ============
+   POSPOS แสดงสต็อกกองเดียวกันซ้ำทุกรหัส จึงรวมตอนแสดงผลเท่านั้น (DB.sales/DB.po ไม่ถูกแก้)
+   DB.packs[รหัสแพ็ค] = {b:รหัสหน่วยย่อย, f:จำนวนหน่วยย่อยต่อแพ็ค, u:หน่วยแพ็ค, bu:หน่วยย่อย, n:ชื่อ}
+   DB.packNo[รหัสแพ็ค] = 1  ← ผู้ใช้ยืนยันว่าไม่ต้องรวม */
+const PACK_RE=/[\s(]*\d+\s*[ก-๙A-Za-z.]+\s*\/\s*[ก-๙]+\s*\)?/g;
+let packGroups={}, packPending=[];
+function baseOf(code){ const p=DB.packs[code]; return p?p.b:code; }
+function packMembers(base){ return [{code:base,f:1},...(packGroups[base]||[])]; }
+function detectPacks(){
+  packPending=[];
+  if(!store.rawStock) return;
+  const groups={};
+  Object.keys(store.rawStock).forEach(c=>{
+    const r=store.rawStock[c]; if(isPO(r.category)) return;
+    const stem=r.name.replace(PACK_RE,"").trim(), k=stem.replace(/\s+/g,"").toLowerCase();
+    if(k) (groups[k]=groups[k]||[]).push({code:c,...r,isBase:stem===r.name});
+  });
+  Object.values(groups).forEach(g=>{
+    const packs=g.filter(r=>!r.isBase), bases=g.filter(r=>r.isBase);
+    if(g.length<2||!packs.length) return;
+    const b=bases.length===1?bases[0]:null;
+    packs.forEach(r=>{
+      if(DB.packs[r.code]||DB.packNo[r.code]) return;
+      const m=r.name.match(/(\d+)\s*[ก-๙A-Za-z.]+\s*\//), byName=m?+m[1]:0;
+      const ratio=b&&b.qty&&r.qty?b.qty/r.qty:0, byQty=Math.round(ratio), byCost=b&&b.cost&&r.cost?r.cost/b.cost:0;
+      const qtyOK=byQty>1&&Math.abs(ratio-byQty)<0.01, costOK=qtyOK&&Math.abs(byCost/byQty-1)<0.15;
+      // รวมอัตโนมัติเมื่อมีหลักฐาน 2 อย่าง: สัดส่วนสต็อก + (ราคาทุน หรือจำนวนในชื่อ)
+      if(qtyOK&&(costOK||byQty===byName)&&!DB.packs[b.code]) DB.packs[r.code]={b:b.code,f:byQty,u:r.unit,bu:b.unit,n:r.name};
+      else packPending.push({code:r.code,name:r.name,qty:r.qty,unit:r.unit,cost:r.cost,base:b?b.code:"",
+        cands:bases.map(x=>x.code+" "+x.name).join(" | "),guess:qtyOK?byQty:(byName||Math.round(byCost)||"")});
+    });
+  });
+}
+/* รวมยอดขาย/PO/สต็อกของรหัสแพ็คเข้ากับหน่วยย่อย (ทำกับ store ที่แปลงใหม่ทุกครั้ง) */
+function mergePacks(){
+  packGroups={};
+  Object.keys(DB.packs).forEach(c=>{ const p=DB.packs[c]; (packGroups[p.b]=packGroups[p.b]||[]).push({code:c,f:p.f}); });
+  const addMonths=(to,from,f)=>Object.keys(from).forEach(k=>to[k]=(to[k]||0)+from[k]*f);
+  Object.keys(packGroups).forEach(b=>{
+    const g=packGroups[b], sb=store.sales[b], pb=store.po[b], s=g.map(m=>store.sales[m.code]).find(Boolean);
+    const st=store.rawStock?store.rawStock[b]:null;
+    if(s||sb){
+      const o=store.sales[b]={...(sb||{name:(st&&st.name)||s.name.replace(PACK_RE,"").trim(),category:s.category,cost:0,sell:0}),byMonth:{...(sb?sb.byMonth:{})}};
+      g.forEach(m=>{ const x=store.sales[m.code]; if(x){ addMonths(o.byMonth,x.byMonth,m.f); if(!o.cost&&x.cost) o.cost=x.cost/m.f; delete store.sales[m.code]; } });
+    }
+    if(pb||g.some(m=>store.po[m.code])){
+      const o=store.po[b]={imported:0,cost:0,costByMonth:{},vendors:{},...(pb||{name:store.sales[b]?store.sales[b].name:""}),
+        byMonth:{},history:[],vendor:primaryVendor(b)};
+      let best="";
+      o.costByMonth={}; const mcAt={};
+      packMembers(b).forEach(m=>{
+        const raw=DB.po[m.code]; if(!raw) return;
+        addMonths(o.byMonth,raw.m||{},m.f);
+        (raw.h||[]).forEach(h=>o.history.push({...h,q:h.q*m.f,c:h.c/m.f,src:m.code}));
+        Object.keys(raw.mc||{}).forEach(k=>{ const at=(raw.mcDate&&raw.mcDate[k])||k; if(!mcAt[k]||at>=mcAt[k]){ mcAt[k]=at; o.costByMonth[k]=raw.mc[k]/m.f; } });
+        const at=raw.coDate||Object.keys(raw.m||{}).filter(k=>k!=="unknown").sort().pop()||"0";
+        if(raw.co&&at.replace("-","")>=best){ best=at.replace("-",""); o.cost=raw.co/m.f; }
+      });
+      o.imported=Object.values(o.byMonth).reduce((a,v)=>a+v,0);
+      g.forEach(m=>delete store.po[m.code]);
+    }
+  });
+  if(store.rawStock){
+    store.stock={};
+    Object.keys(store.rawStock).forEach(c=>{ if(!DB.packs[c]||!store.rawStock[DB.packs[c].b]) store.stock[c]=store.rawStock[c]; });
+  }
+}
+/* ข้อความอ้างอิงหน่วยใหญ่ (ไม่ปัดจำนวน) เช่น "ลังละ 144 ก้อน" ใช้หน่วยที่ซื้อล่าสุด */
+function packNote(code){
+  const g=packGroups[code]; if(!g) return "";
+  const last=c=>{ const p=DB.po[c]; return p?Object.keys(p.m).filter(k=>k!=="unknown").sort().pop()||"":""; };
+  const m=g.slice().sort((a,b)=>last(b.code).localeCompare(last(a.code))||b.f-a.f)[0], p=DB.packs[m.code];
+  return `<div class="muted" style="font-size:11px">${esc(p.u||"แพ็ค")}ละ ${fmt(m.f)} ${esc(p.bu||"หน่วย")}</div>`;
+}
+function unitOf(code){
+  const st=store.stock?store.stock[code]:null, g=packGroups[code];
+  return (st&&st.unit)||(g&&DB.packs[g[0].code].bu)||"";
+}
+function renderPacks(){
+  const el=document.getElementById("packArea"), q=(document.getElementById("packSearch").value||"").trim().toLowerCase();
+  const hit=(c,n)=>!q||(c+" "+n).toLowerCase().includes(q);
+  const merged=Object.keys(DB.packs), show=merged.filter(c=>hit(c,DB.packs[c].n)).slice(0,100), pend=packPending.filter(p=>hit(p.code,p.name));
+  el.innerHTML=`<div class="vtotal">รวมแล้ว <b>${fmt(merged.length)}</b> รหัส ใน <b>${fmt(Object.keys(packGroups).length)}</b> สินค้า · รอยืนยัน <b style="color:var(--amber)">${store.rawStock?fmt(packPending.length):"-"}</b> รหัส
+      ${store.rawStock?"":'<div class="note">อัปไฟล์สต็อกเพื่อค้นหารหัสแพ็คใหม่ (รายการที่รวมแล้วจำไว้ให้)</div>'}</div>
+    <details class="vgroup"${pend.length&&q?" open":""}><summary><b>รอยืนยัน</b> <span class="muted">${fmt(pend.length)} รหัส ระบบไม่แน่ใจจึงยังไม่รวม</span></summary><div class="vbody">`+
+    tableHTML(["รหัสแพ็ค","ชื่อ","สต็อก","รหัสหน่วยย่อย","1 แพ็ค = กี่หน่วยย่อย",""],pend,p=>
+      `<tr><td>${esc(p.code)}</td><td title="${esc(p.cands)}">${esc(p.name)}</td><td class="num">${fmtM(p.qty)} ${esc(p.unit)}</td>
+       <td><input class="pk-b" value="${esc(p.base)}" style="width:130px"></td><td><input class="pk-f" type="number" min="2" value="${esc(p.guess)}" style="width:80px"></td>
+       <td><button class="ghost" data-pk="yes" data-c="${esc(p.code)}">รวม</button> <button class="ghost" data-pk="no" data-c="${esc(p.code)}">ไม่รวม</button></td></tr>`)+
+    `</div></details><details class="vgroup"${show.length&&q?" open":""}><summary><b>รวมแล้ว</b> <span class="muted">แสดง ${fmt(show.length)} จาก ${fmt(merged.length)} ใช้ช่องค้นหาเพื่อหารายการอื่น</span></summary><div class="vbody">`+
+    tableHTML(["รหัสแพ็ค","ชื่อ","รวมเข้ากับ","1 แพ็ค =",""],show,c=>{ const p=DB.packs[c];
+      return `<tr><td>${esc(c)}</td><td>${esc(p.n)}</td><td>${esc(p.b)}</td><td class="num">${fmt(p.f)} ${esc(p.bu)}</td><td><button class="ghost" data-pk="undo" data-c="${esc(c)}">ยกเลิกการรวม</button></td></tr>`; })+`</div></details>`;
+}
+function packAction(btn){
+  const c=btn.dataset.c, act=btn.dataset.pk;
+  if(!dbReady){ alert(saveError||"กำลังเปิดคลังข้อมูล"); return; }
+  if(act==="yes"){
+    const tr=btn.closest("tr"), b=tr.querySelector(".pk-b").value.trim(), f=+tr.querySelector(".pk-f").value, raw=store.rawStock;
+    if(!raw||!raw[b]){ alert("ไม่พบรหัสหน่วยย่อย "+b+" ในไฟล์สต็อก"); return; }
+    if(b===c||DB.packs[b]||packGroups[c]){ alert("รหัสนี้รวมซ้อนกันไม่ได้ ให้ใช้รหัสหน่วยย่อยที่สุด"); return; }
+    if(!Number.isInteger(f)||f<2){ alert("จำนวนต้องเป็นจำนวนเต็มตั้งแต่ 2 ขึ้นไป"); return; }
+    DB.packs[c]={b,f,u:raw[c].unit,bu:raw[b].unit,n:raw[c].name};
+  } else { delete DB.packs[c]; DB.packNo[c]=1; }
+  detectPacks(); afterVaultChange(); recalc();
 }
 
 /* ================= CORE CALCULATION ================= */
@@ -933,12 +1046,12 @@ function renderTable(res,best){
        <td class="num">${r.qty==null?'-':fmt(r.qty)}</td>
        <td class="num">${r.salesYears?fmtM(r.avgTargetSales):'<span class="muted">ไม่เคยขาย</span>'}</td>
        <td class="num muted">${r.importYears?fmtM(r.avgTargetImport):'-'}</td>
-       <td class="num" style="font-weight:700;color:${r.recommend>0?'var(--green)':'var(--muted)'}">${r.recommend==null?'<span class="muted">รอพิจารณา</span>':(r.recommend>0?fmt(r.recommend):'พอแล้ว')}</td></tr>`);
+       <td class="num" style="font-weight:700;color:${r.recommend>0?'var(--green)':'var(--muted)'}">${r.recommend==null?'<span class="muted">รอพิจารณา</span>':(r.recommend>0?fmt(r.recommend)+" "+esc(unitOf(r.code))+packNote(r.code):'พอแล้ว')}</td></tr>`);
   } else if(currentTab==="reorder"){
     html=tableHTML(["รหัส","ชื่อสินค้า","ผู้ขาย","คงเหลือ","เฉลี่ยเดือนเป้าหมาย(3ปี)","แนะนำให้สั่ง"],flt(res.reorder),r=>
       `<tr data-code="${r.code}"><td>${r.code}</td><td>${r.name}</td><td class="muted">${r.vendor||"—"}</td>
        <td class="num">${fmt(r.qty)}</td><td class="num">${fmtM(r.avgTarget)}</td>
-       <td class="num" style="color:var(--green);font-weight:700">${fmt(r.recommend)}</td></tr>`);
+       <td class="num" style="color:var(--green);font-weight:700">${fmt(r.recommend)} ${esc(unitOf(r.code))}${packNote(r.code)}</td></tr>`);
   } else if(currentTab==="vendor"){
     const groups={};
     flt(res.reorder).forEach(r=>{ const v=r.vendor||"— ไม่ทราบผู้ขาย (ไม่มีประวัติ PO) —"; (groups[v]=groups[v]||[]).push(r); });
@@ -959,7 +1072,7 @@ function renderTable(res,best){
             <table><thead><tr><th>รหัส</th><th>ชื่อสินค้า</th><th>คงเหลือ</th><th>แนะนำให้สั่ง</th><th>ทุน/ชิ้น</th><th>รวมเงิน</th></tr></thead>
             <tbody>${items.map(x=>`<tr data-code="${x.code}"><td>${x.code}</td><td>${x.name}</td>
               <td class="num">${fmt(x.qty)}</td>
-              <td class="num" style="color:var(--green);font-weight:700">${fmt(x.recommend)}</td>
+              <td class="num" style="color:var(--green);font-weight:700">${fmt(x.recommend)} ${esc(unitOf(x.code))}${packNote(x.code)}</td>
               <td class="num">${fmtM(x.cost)}</td>
               <td class="num">${money(x.recommend*(x.cost||0))}</td></tr>`).join("")}</tbody></table>
           </div></div></details>`;
@@ -1083,14 +1196,14 @@ function renderPlan(){
       <div class="note">คาดว่าขาย = เฉลี่ยเดือนเดียวกันของปี ${d.yrs.map(k=>k.slice(0,4)).join(", ")} (นับปีที่ขายไม่ได้เป็น 0${g?`, ปรับ ${g}%`:""}) · เป็นค่าประมาณและยังไม่หักของที่มีอยู่${miss.length?` · <span style="color:var(--amber)">⚠️ ไม่มีไฟล์ยอดขาย ${miss.map(monthLabel).join(", ")}</span>`:""}</div></div>`+
     tableHTML(["#","รหัส","ชื่อสินค้า","คาดว่าขาย","ช่วงที่เคยขาย","คำแนะนำ",...d.yrs.map(monthLabel),'<span class="ponly">ของที่มี</span>'],d.shown.map((r,i)=>({...r,i})),r=>
       `<tr data-code="${esc(r.code)}" style="cursor:pointer"><td class="num">${r.i+1}</td><td>${esc(r.code)}</td><td>${esc(r.name)}</td>
-       <td class="num" style="font-weight:700;color:var(--accent2)">${fmt(r.forecast)}</td><td class="num">${r.used<2?"-":fmt(r.min)+"–"+fmt(r.max)}</td><td>${ADV[r.adv]}</td>
+       <td class="num" style="font-weight:700;color:var(--accent2)">${fmt(r.forecast)} ${esc(unitOf(r.code))}${packNote(r.code)}</td><td class="num">${r.used<2?"-":fmt(r.min)+"–"+fmt(r.max)}</td><td>${ADV[r.adv]}</td>
        ${r.hist.map(v=>`<td class="num">${v==null?'<span class="muted">ยังไม่เริ่มขาย</span>':fmt(v)}</td>`).join("")}
        <td><span class="ponly">________</span></td></tr>`);
 }
 function exportPlan(){
   const d=planFiltered(); if(!d.shown.length) return;
   const ws=XLSX.utils.json_to_sheet(d.shown.map((r,i)=>{
-    const o={อันดับ:i+1,รหัส:r.code,ชื่อสินค้า:r.name,หมวด:r.category,คาดว่าขาย:r.forecast,ต่ำสุด:r.min,สูงสุด:r.max};
+    const o={อันดับ:i+1,รหัส:r.code,ชื่อสินค้า:r.name,หมวด:r.category,คาดว่าขาย:r.forecast,หน่วย:unitOf(r.code),ต่ำสุด:r.min,สูงสุด:r.max};
     d.yrs.forEach((k,j)=>o[monthLabel(k)]=r.hist[j]==null?"":r.hist[j]);
     return {...o,คำแนะนำ:ADV[r.adv]};
   }));
@@ -1143,7 +1256,7 @@ function showMonthlyBest(){
       <div class="note">ไม่รวมหมวดพีโอ · ▲▼ คือส่วนต่างเทียบเดือนนั้น · คลิกแถวเพื่อดูรายละเอียด</div></div>`+
     tableHTML(["อันดับ","รหัส","ชื่อสินค้า","หมวด","ขายได้","เทียบ "+monthLabel(r.prevKey),"เทียบ "+monthLabel(r.yearKey),"อันดับเดือนก่อน","สถานะ"],r.rows,x=>
       `<tr data-code="${x.code}" style="cursor:pointer"><td class="num">${x.rank}</td><td>${x.code}</td><td>${x.name}</td><td class="muted">${x.category}</td>
-       <td class="num" style="font-weight:700">${fmt(x.sold)}</td><td class="num">${mbDiff(x.sold,x.prev)}</td><td class="num">${mbDiff(x.sold,x.year)}</td>
+       <td class="num" style="font-weight:700">${fmt(x.sold)} ${esc(unitOf(x.code))}</td><td class="num">${mbDiff(x.sold,x.prev)}</td><td class="num">${mbDiff(x.sold,x.year)}</td>
        <td class="num">${x.prevRank||(have.has(r.prevKey)?"ไม่ติด":"-")}</td>
        <td>${x.di.manual?'<span class="pill dead">เลิกขาย</span>':(x.di.auto?'<span class="pill stuck">อาจเลิกจำหน่าย</span>':'')}</td></tr>`);
 }
@@ -1188,6 +1301,7 @@ function pickProd(i){
 
 /* ---------- รายละเอียดสินค้า (คลิกที่แถว) ---------- */
 function showProductDetail(code){
+  code=baseOf(code);
   const sa=store.sales[code], po=store.po[code], st=store.stock?store.stock[code]:null;
   if(!sa && !po && !st){ return; }
   const name=(st&&st.name)||(sa&&sa.name)||(po&&po.name)||"";
@@ -1263,6 +1377,8 @@ function showProductDetail(code){
       <tbody>${sm.map(k=>`<tr><td>${monthLabel(k)}</td><td class="num">${fmt(bm[k])}</td></tr>`).join("")}</tbody></table></div>`;
   } else html+=`<div class="dhint">ยังไม่มีข้อมูลยอดขายในคลัง</div>`;
   html+=`</div>`;
+
+  if(packGroups[code]) html+=`<div class="dsec"><h4>🔗 รวมจากหลายรหัส (ตัวเลขทั้งหมดเป็นหน่วยย่อย)</h4>${packMembers(code).map(m=>`<div class="dhint">${esc(m.code)} · ${m.f===1?"หน่วยย่อย "+esc(unitOf(code)):esc(DB.packs[m.code].n)+" = "+fmt(m.f)+" "+esc(unitOf(code))}</div>`).join("")}</div>`;
 
   // ---- ปุ่มทำเครื่องหมายเลิกขาย ----
   const di=discInfo(code);
@@ -1370,7 +1486,7 @@ async function handleFiles(fileList){
 
 /* re-aggregate everything from the stored raw rows (called on upload & whenever a file's month changes) */
 function rebuildAll(){
-  store.stock=null;
+  store.stock=null; store.rawStock=null;
   const seenSalesMonth={};
   store.files.forEach(info=>{
     if(!info.rows){ if(info.status==="กำลังอ่าน...") info.status="✗ อ่านไฟล์ไม่ได้"; return; }
@@ -1395,6 +1511,7 @@ function rebuildAll(){
       info.ok=false; info.status="✗ ไม่รู้จักประเภทไฟล์ (ดูจากชื่อไฟล์)";
     }
   });
+  detectPacks();
   saveDB().then(ok=>{
     store.files.forEach(f=>{ if(f.status) f.status=f.status.replace("⏳ กำลังบันทึก",ok?"💾 จำไว้แล้ว":"⛔ ยังไม่ได้บันทึก"); });
     renderFileList();
@@ -1417,6 +1534,7 @@ function deriveFromDB(){
     store.po[code]={imported:tot,cost:p.co||0,byMonth:p.m||{},costByMonth:p.mc||{},name:p.n||"",
                     vendor:primaryVendor(code),vendors:p.vs||{},history:p.h||[]};
   });
+  mergePacks();
   DISC=new Set(DB.disc||[]);
   const ms=allSalesMonths(), last=ms[ms.length-1];
   const w=last?Array.from({length:DISC_SALE_MONTHS},(_,i)=>shiftMonth(last,-i)):[];
@@ -1498,7 +1616,7 @@ function clearPO(){
 }
 function clearDB(){
   if(!confirm("ล้างคลังข้อมูลทั้งหมด (ยอดขายและ PO ที่จำไว้)?\nการกระทำนี้ย้อนกลับไม่ได้ — แนะนำให้กด 'สำรองเป็นไฟล์' ก่อน")) return;
-  DB={sales:{},po:{},poDocs:{},disc:[]};
+  DB=normDB({});
   afterVaultChange();
 }
 function backupDB(){
@@ -1515,7 +1633,7 @@ function restoreDB(file){
     try{
       const d=JSON.parse(e.target.result);
       if(!d || (!d.sales && !d.po)){ alert("ไฟล์สำรองไม่ถูกต้อง"); return; }
-      DB={sales:d.sales||{},po:d.po||{},poDocs:d.poDocs||{},disc:d.disc||[]};
+      DB=normDB(d);
       afterVaultChange();
       alert("กู้คืนคลังข้อมูลเรียบร้อย\nยอดขาย "+dbSalesMonths().length+" เดือน · PO "+dbPoMonths().length+" เดือน");
     }catch(err){ alert("อ่านไฟล์สำรองไม่ได้: "+err.message); }
@@ -1555,6 +1673,7 @@ function renderFileList(){
 function refreshMonthPickers(){
   refreshMbPicker();
   refreshPlan();
+  renderPacks();
   const months=allSalesMonths();
   const opts=months.map(k=>{const[y,m]=k.split("-");return `<option value="${k}">${THMONTHS[+m]} ${y}</option>`;}).join("");
   const bf=document.getElementById("bsFrom"), bt=document.getElementById("bsTo");
@@ -1618,6 +1737,9 @@ document.getElementById("clearBtn").onclick=clearDB;
 document.getElementById("restoreBtn").onclick=()=>document.getElementById("restoreInput").click();
 document.getElementById("restoreInput").addEventListener("change",e=>{ if(e.target.files[0]) restoreDB(e.target.files[0]); e.target.value=""; });
 
+/* packs */
+document.getElementById("packSearch").addEventListener("input",renderPacks);
+document.getElementById("packArea").addEventListener("click",e=>{ const b=e.target.closest("[data-pk]"); if(b) packAction(b); });
 /* plan */
 ["planCat","planAdv","planTop"].forEach(id=>document.getElementById(id).onchange=renderPlan);
 document.getElementById("planMonth").onchange=e=>{ document.getElementById("targetMonth").value=+e.target.value.slice(5); recalc(); };
