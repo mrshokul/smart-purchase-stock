@@ -154,6 +154,7 @@
   <p>ร้านเครื่องเขียน / เครื่องใช้สำนักงาน · วิเคราะห์จากไฟล์ Excel (POSPOS) · ข้อมูลไม่ถูกเก็บ ประมวลผลในเครื่องเท่านั้น</p>
 </header>
 <div class="wrap">
+  <div id="saveError" class="alert-box alert-red" role="alert" hidden></div>
 
   <!-- STEP 1: UPLOAD -->
   <div class="card">
@@ -203,7 +204,7 @@ export_purchase_2025_07.xlsx     ← PO</div>
       <button class="ghost" id="clearBtn" style="border-color:#7f1d1d;color:#fca5a5">🗑 ล้างคลังข้อมูลทั้งหมด</button>
       <input id="restoreInput" type="file" accept=".json,application/json" class="hidden">
     </div>
-    <div class="note">ข้อมูลถูกจำไว้ในเบราว์เซอร์เครื่องนี้เท่านั้น (ไม่ได้ส่งขึ้นเซิร์ฟเวอร์) · ถ้าจะย้ายเครื่องหรือกลัวแคชถูกล้าง ให้กด "สำรองเป็นไฟล์" เก็บไว้</div>
+    <div class="note">ข้อมูลถูกจำไว้ในเบราว์เซอร์เครื่องนี้ และเก็บใน Google Drive ของคุณเมื่อเชื่อมบัญชี · ถ้าจะย้ายเครื่องหรือกลัวแคชถูกล้าง ให้กด "สำรองเป็นไฟล์" เก็บไว้</div>
   </div>
 
   <!-- Google Drive sync -->
@@ -296,23 +297,72 @@ const PO_EXCLUDE="พีโอ";
 const store={sales:{}, stock:null, po:{}, files:[]};   // derived per-session view used by compute()
 let lastResult=null;
 
-/* ============ คลังข้อมูลถาวร (localStorage) ============
+/* ============ คลังข้อมูลถาวร (IndexedDB) ============
    DB.sales[code] = {n:ชื่อ, c:หมวด, co:ทุน, m:{'YYYY-MM':จำนวนที่ขาย}}
    DB.po[code]    = {n:ชื่อ, co:ทุน, m:{'YYYY-MM':จำนวนที่นำเข้า}}
    DB.poDocs[po_code] = 'YYYY-MM'   ← กันนับซ้ำเมื่ออัปไฟล์ PO ใบเดิมอีกรอบ */
 const LS_KEY="smartstock_db_v1";
-let DB={sales:{},po:{},poDocs:{},disc:[]};
+let DB={sales:{},po:{},poDocs:{},disc:[],savedAt:0};
 let DISC=new Set();                         // รหัสสินค้าที่ทำเครื่องหมาย "เลิกขาย" เอง
-function loadDB(){
-  try{const s=localStorage.getItem(LS_KEY); if(s){const d=JSON.parse(s); DB={sales:d.sales||{},po:d.po||{},poDocs:d.poDocs||{},disc:d.disc||[]};}}
-  catch(e){console.warn("โหลดคลังข้อมูลไม่ได้",e);}
+/* เก็บใน IndexedDB (จุได้มากกว่า localStorage มาก) · localStorage ใช้แค่ย้ายข้อมูลเดิมครั้งแรก */
+const IDB_NAME="smartstock", IDB_STORE="kv";
+let dbReady=false, pendingSaves=0, saveError="";
+function normDB(d){ return {sales:d.sales||{},po:d.po||{},poDocs:d.poDocs||{},disc:d.disc||[],savedAt:d.savedAt||0}; }
+let idbPromise=null;
+function idbOpen(){
+  if(!idbPromise) idbPromise=new Promise((res,rej)=>{
+    const r=indexedDB.open(IDB_NAME,1);
+    r.onupgradeneeded=()=>r.result.createObjectStore(IDB_STORE);
+    r.onsuccess=()=>res(r.result);
+    r.onerror=()=>rej(r.error);
+  }).catch(e=>{ idbPromise=null; throw e; });
+  return idbPromise;
+}
+async function idbGet(){
+  const d=await idbOpen();
+  return new Promise((res,rej)=>{ const q=d.transaction(IDB_STORE).objectStore(IDB_STORE).get("db"); q.onsuccess=()=>res(q.result); q.onerror=()=>rej(q.error); });
+}
+async function idbPut(v){
+  const d=await idbOpen();
+  return new Promise((res,rej)=>{ const t=d.transaction(IDB_STORE,"readwrite"); t.objectStore(IDB_STORE).put(v,"db");
+    t.oncomplete=()=>res(); t.onerror=()=>rej(t.error); t.onabort=()=>rej(t.error||new Error("การบันทึกถูกยกเลิก")); });
+}
+function showSaveError(msg){
+  saveError=msg;
+  const el=document.getElementById("saveError");
+  el.textContent=msg; el.hidden=!msg;
+}
+async function loadDB(){
+  try{
+    let d=await idbGet();
+    if(!d){
+      const old=localStorage.getItem(LS_KEY);       // ย้ายข้อมูลเดิม (ต้นฉบับยังเก็บไว้)
+      if(old){ d=JSON.parse(old); await idbPut(normDB(d)); }
+    }
+    if(d) DB=normDB(d);
+    dbReady=true;
+    if(navigator.storage&&navigator.storage.persist) navigator.storage.persist().catch(()=>{});
+  }catch(e){
+    console.warn("โหลดคลังข้อมูลไม่ได้",e);
+    showSaveError("⛔ เปิดคลังข้อมูลในเครื่องไม่ได้ ("+((e&&e.message)||e)+") ระบบหยุดบันทึกและ sync เพื่อไม่ให้ทับข้อมูลเดิม กรุณาโหลดหน้านี้ใหม่");
+  }
+}
+/* เขียนลงเครื่อง คืนค่า true เมื่อบันทึกสำเร็จจริง */
+async function persistDB(){
+  if(!dbReady) return false;
+  pendingSaves++;
+  try{ await idbPut(DB); showSaveError(""); return true; }
+  catch(e){
+    console.warn("บันทึกคลังข้อมูลไม่ได้",e);
+    showSaveError("⛔ บันทึกลงเครื่องไม่สำเร็จ ("+((e&&e.message)||e)+") อย่าปิดหน้านี้ ให้กด 'สำรองเป็นไฟล์' ก่อน");
+    return false;
+  }finally{ pendingSaves--; }
 }
 function saveDB(){
+  if(!dbReady) return Promise.resolve(false);
   DB.savedAt=Date.now();
-  try{localStorage.setItem(LS_KEY,JSON.stringify(DB));}
-  catch(e){console.warn("บันทึกคลังข้อมูลไม่ได้",e); return false;}
-  scheduleDriveSync();
-  return true;
+  scheduleDriveSync();      // Drive ต้อง sync แม้เครื่องจะเขียนไม่สำเร็จ
+  return persistDB();
 }
 function dbSalesMonths(){const s=new Set();Object.values(DB.sales).forEach(p=>Object.keys(p.m).forEach(k=>s.add(k)));return [...s].sort();}
 function dbPoMonths(){const s=new Set();Object.values(DB.po).forEach(p=>Object.keys(p.m).forEach(k=>s.add(k)));return [...s].sort();}
@@ -368,8 +418,8 @@ async function driveDownload(){
   if(!gFileId) return null;
   const t=await ensureToken();
   const r=await fetch("https://www.googleapis.com/drive/v3/files/"+gFileId+"?alt=media",{headers:{Authorization:"Bearer "+t}});
-  if(!r.ok) return null;
-  try{ return await r.json(); }catch(e){ return null; }
+  if(!r.ok) throw new Error("โหลดไฟล์จาก Drive ไม่ได้ ("+r.status+")");   // ห้ามถือว่า "ไม่มีข้อมูล" แล้วเขียนทับ
+  return await r.json();
 }
 async function driveUpload(obj){
   const t=await ensureToken();
@@ -398,6 +448,7 @@ async function fetchDriveEmail(){
 function localHasData(){ return Object.keys(DB.sales).length>0 || Object.keys(DB.po).length>0; }
 
 async function driveConnect(){
+  if(!dbReady) return;
   try{
     updateDriveStatus("busy","กำลังเชื่อม Google Drive...");
     await ensureToken();
@@ -414,7 +465,7 @@ async function driveSyncOnConnect(){
     const rAt=remote.savedAt||0, lAt=DB.savedAt||0;
     if(!localHasData() || rAt>lAt){
       DB={sales:remote.sales||{},po:remote.po||{},poDocs:remote.poDocs||{},disc:remote.disc||[],savedAt:remote.savedAt||Date.now()};
-      try{localStorage.setItem(LS_KEY,JSON.stringify(DB));}catch(e){}
+      await persistDB();
       deriveFromDB(); renderVault(); refreshMonthPickers(); updateSummary(); runProdSearch();
       gLastSync=Date.now(); updateDriveStatus("on","โหลดข้อมูลจาก Drive แล้ว");
     } else if(lAt>rAt){
@@ -432,7 +483,8 @@ function scheduleDriveSync(){
   gSyncTimer=setTimeout(doDriveSync,2500);
 }
 async function doDriveSync(){
-  if(!gConnected||gSyncing) return;
+  if(!gConnected) return;
+  if(gSyncing){ scheduleDriveSync(); return; }
   gSyncing=true;
   try{ updateDriveStatus("busy","กำลัง sync ขึ้น Drive..."); await driveUpload(DB); gLastSync=Date.now(); updateDriveStatus(); }
   catch(e){ updateDriveStatus("err","sync ไม่สำเร็จ: "+(e.message||e)); }
@@ -452,7 +504,7 @@ async function drivePullNow(){
     const remote=await driveDownload();
     if(remote && (remote.sales||remote.po)){
       DB={sales:remote.sales||{},po:remote.po||{},poDocs:remote.poDocs||{},disc:remote.disc||[],savedAt:remote.savedAt||Date.now()};
-      try{localStorage.setItem(LS_KEY,JSON.stringify(DB));}catch(e){}
+      await persistDB();
       deriveFromDB(); renderVault(); refreshMonthPickers(); updateSummary(); runProdSearch();
       gLastSync=Date.now(); updateDriveStatus("on","ดึงข้อมูลจาก Drive แล้ว");
     } else { updateDriveStatus("on","ยังไม่มีไฟล์ข้อมูลบน Drive"); }
@@ -1198,6 +1250,7 @@ fileInput.addEventListener("change",e=>handleFiles(e.target.files));
 function validPeriod(p){return p&&p.m>=1&&p.m<=12&&p.y>=2000&&p.y<=2100;}
 
 async function handleFiles(fileList){
+  if(!dbReady){ alert(saveError||"กำลังเปิดคลังข้อมูล กรุณารอสักครู่"); return; }
   const dupNames=[], replacedStock=[];
   for(const f of fileList){
     // กันอัปไฟล์เดิมซ้ำ (ชื่อ + ขนาดตรงกัน)
@@ -1241,15 +1294,18 @@ function rebuildAll(){
       }
       seenSalesMonth[key]=info.file;
       const r=mergeSales(info.rows,key); info.ok=true;
-      info.status="✓ ยอดขาย "+r.rows+" รายการ · "+monthLabel(key)+" · 💾 จำไว้แล้ว";
+      info.status="✓ ยอดขาย "+r.rows+" รายการ · "+monthLabel(key)+" · ⏳ กำลังบันทึก";
     } else if(t==="po"){
       const r=mergePO(info.rows); info.ok=true;
-      info.status="✓ PO ใหม่ "+r.newDocs+" ใบ ("+r.rows+" รายการ)"+(r.dupDocs?" · ข้ามใบซ้ำ "+r.dupDocs+" ใบ":"")+" · 💾 จำไว้แล้ว";
+      info.status="✓ PO ใหม่ "+r.newDocs+" ใบ ("+r.rows+" รายการ)"+(r.dupDocs?" · ข้ามใบซ้ำ "+r.dupDocs+" ใบ":"")+" · ⏳ กำลังบันทึก";
     } else {
       info.ok=false; info.status="✗ ไม่รู้จักประเภทไฟล์ (ดูจากชื่อไฟล์)";
     }
   });
-  saveDB();
+  saveDB().then(ok=>{
+    store.files.forEach(f=>{ if(f.status) f.status=f.status.replace("⏳ กำลังบันทึก",ok?"💾 จำไว้แล้ว":"⛔ ยังไม่ได้บันทึก"); });
+    renderFileList();
+  });
   deriveFromDB();
   renderFileList(); renderVault(); refreshMonthPickers(); updateSummary();
 }
@@ -1354,6 +1410,7 @@ function backupDB(){
   document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(a.href);
 }
 function restoreDB(file){
+  if(!dbReady){ alert(saveError||"กำลังเปิดคลังข้อมูล กรุณารอสักครู่"); return; }
   const r=new FileReader();
   r.onload=e=>{
     try{
@@ -1474,8 +1531,11 @@ document.getElementById("drivePushBtn").onclick=drivePushNow;
 document.getElementById("drivePullBtn").onclick=drivePullNow;
 
 /* ---- startup: โหลดคลังข้อมูลที่จำไว้ ---- */
-loadDB(); deriveFromDB(); renderVault(); refreshMonthPickers(); updateSummary(); runProdSearch();
-updateDriveStatus(); driveAutoConnect();
+window.addEventListener("beforeunload",e=>{ if(pendingSaves||(saveError&&dbReady)){ e.preventDefault(); e.returnValue=""; } });
+loadDB().then(()=>{
+  deriveFromDB(); renderVault(); refreshMonthPickers(); updateSummary(); runProdSearch();
+  updateDriveStatus(); if(dbReady) driveAutoConnect();
+});
 </script>
 </body>
 </html>
