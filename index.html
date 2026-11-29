@@ -229,6 +229,17 @@ export_purchase_2025_07.xlsx     ← PO</div>
     <div class="note" id="prodSearchNote"></div>
   </div>
 
+  <!-- รายงานขายดีรายเดือน -->
+  <div class="card">
+    <h2>🏆 รายงานสินค้าขายดีรายเดือน (Top 100 ไม่ต้องกดประมวลผล)</h2>
+    <div class="settings">
+      <div class="fld"><label>เดือนที่ต้องการดู</label><select id="mbMonth"></select></div>
+      <button class="ghost" id="mbShow">📊 แสดงรายงาน</button>
+      <button class="ghost" id="mbExport">⬇ Export (Excel)</button>
+    </div>
+    <div id="mbArea" style="margin-top:12px"></div>
+  </div>
+
   <!-- STEP 2: SETTINGS -->
   <div class="card">
     <h2>2) ตั้งค่าการคำนวณ</h2>
@@ -947,6 +958,61 @@ function buildAlerts(res,best){
   }
   return parts.join("");
 }
+/* ---------- รายงานขายดีรายเดือน ---------- */
+const MB_TOP=100;
+function shiftMonth(k,d){
+  const [y,m]=k.split("-").map(Number), t=y*12+(m-1)+d;
+  return Math.floor(t/12)+"-"+String(t%12+1).padStart(2,"0");
+}
+function monthlyBest(key){
+  const have=new Set(allSalesMonths()), prevKey=shiftMonth(key,-1), yearKey=shiftMonth(key,-12);
+  const rank=k=>Object.keys(store.sales).filter(c=>{
+    const st=store.stock?store.stock[c]:null;
+    return store.sales[c].byMonth[k]>0 && !isPO((st&&st.category)||store.sales[c].category);
+  }).sort((a,b)=>store.sales[b].byMonth[k]-store.sales[a].byMonth[k]);
+  const all=rank(key), prevRank={};
+  rank(prevKey).forEach((c,i)=>prevRank[c]=i+1);
+  // เดือนที่ไม่มีไฟล์ในคลัง = null (ไม่ใช่ขายได้ 0)
+  const at=(c,k)=>have.has(k)?(store.sales[c].byMonth[k]||0):null;
+  return {key,prevKey,yearKey,count:all.length,
+    total:all.reduce((s,c)=>s+store.sales[c].byMonth[key],0),
+    rows:all.slice(0,MB_TOP).map((c,i)=>({code:c,rank:i+1,name:store.sales[c].name,category:store.sales[c].category,
+      sold:store.sales[c].byMonth[key],prev:at(c,prevKey),year:at(c,yearKey),prevRank:prevRank[c]||null,di:discInfo(c)}))};
+}
+function refreshMbPicker(){
+  const sel=document.getElementById("mbMonth"), old=sel.value, ms=allSalesMonths().reverse();
+  sel.innerHTML=ms.map(k=>`<option value="${k}">${monthLabel(k)}</option>`).join("");
+  if(ms.length) sel.value=ms.includes(old)?old:ms[0];
+  document.getElementById("mbArea").innerHTML=ms.length?"":'<div class="empty">ยังไม่มียอดขายในคลัง</div>';
+}
+function mbDiff(cur,old){
+  if(old==null) return '<span class="muted">ไม่มีข้อมูล</span>';
+  const d=cur-old, col=d>0?"var(--green)":(d<0?"var(--red)":"var(--muted)");
+  return `${fmt(old)} <span style="color:${col}">(${d>0?"▲":(d<0?"▼":"=")}${d?fmt(Math.abs(d)):""})</span>`;
+}
+function showMonthlyBest(){
+  const key=document.getElementById("mbMonth").value; if(!key) return;
+  const r=monthlyBest(key), have=new Set(allSalesMonths());
+  document.getElementById("mbArea").innerHTML=
+    `<div class="vtotal">${monthLabel(key)}: ขายได้ <b>${fmt(r.count)}</b> สินค้า รวม <b>${fmt(r.total)}</b> หน่วย
+      <div class="note">ไม่รวมหมวดพีโอ · ▲▼ คือส่วนต่างเทียบเดือนนั้น · คลิกแถวเพื่อดูรายละเอียด</div></div>`+
+    tableHTML(["อันดับ","รหัส","ชื่อสินค้า","หมวด","ขายได้","เทียบ "+monthLabel(r.prevKey),"เทียบ "+monthLabel(r.yearKey),"อันดับเดือนก่อน","สถานะ"],r.rows,x=>
+      `<tr data-code="${x.code}" style="cursor:pointer"><td class="num">${x.rank}</td><td>${x.code}</td><td>${x.name}</td><td class="muted">${x.category}</td>
+       <td class="num" style="font-weight:700">${fmt(x.sold)}</td><td class="num">${mbDiff(x.sold,x.prev)}</td><td class="num">${mbDiff(x.sold,x.year)}</td>
+       <td class="num">${x.prevRank||(have.has(r.prevKey)?"ไม่ติด":"-")}</td>
+       <td>${x.di.manual?'<span class="pill dead">เลิกขาย</span>':(x.di.auto?'<span class="pill stuck">อาจเลิกจำหน่าย</span>':'')}</td></tr>`);
+}
+function exportMonthlyBest(){
+  const key=document.getElementById("mbMonth").value; if(!key) return;
+  const r=monthlyBest(key), v=n=>n==null?"":n;
+  const ws=XLSX.utils.json_to_sheet(r.rows.map(x=>({อันดับ:x.rank,รหัส:x.code,ชื่อสินค้า:x.name,หมวด:x.category,ขายได้:x.sold,
+    [monthLabel(r.prevKey)]:v(x.prev),[monthLabel(r.yearKey)]:v(x.year),อันดับเดือนก่อน:v(x.prevRank),
+    สถานะ:x.di.manual?"เลิกขาย":(x.di.auto?"อาจเลิกจำหน่าย":"")})));
+  const wb=XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb,ws,key);
+  XLSX.writeFile(wb,`สินค้าขายดี_${key}.xlsx`);
+}
+
 /* ---------- ค้นหาสินค้าเจาะจง ---------- */
 function allProducts(){
   const map={};
@@ -1331,6 +1397,7 @@ function renderFileList(){
   }).join("");
 }
 function refreshMonthPickers(){
+  refreshMbPicker();
   const months=allSalesMonths();
   const opts=months.map(k=>{const[y,m]=k.split("-");return `<option value="${k}">${THMONTHS[+m]} ${y}</option>`;}).join("");
   const bf=document.getElementById("bsFrom"), bt=document.getElementById("bsTo");
@@ -1394,6 +1461,12 @@ document.getElementById("clearBtn").onclick=clearDB;
 document.getElementById("restoreBtn").onclick=()=>document.getElementById("restoreInput").click();
 document.getElementById("restoreInput").addEventListener("change",e=>{ if(e.target.files[0]) restoreDB(e.target.files[0]); e.target.value=""; });
 
+/* monthly best-seller report */
+document.getElementById("mbShow").onclick=showMonthlyBest;
+document.getElementById("mbExport").onclick=exportMonthlyBest;
+document.getElementById("mbArea").addEventListener("click",e=>{
+  const tr=e.target.closest("tr[data-code]"); if(tr) showProductDetail(tr.dataset.code);
+});
 /* google drive buttons */
 document.getElementById("driveConnectBtn").onclick=driveConnect;
 document.getElementById("driveDisconnectBtn").onclick=driveDisconnect;
