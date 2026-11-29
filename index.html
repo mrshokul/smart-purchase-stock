@@ -828,7 +828,7 @@ function compute(targetM,growthPct){
     const di=discInfo(code);
     if(di.disc){
       res.discontinued.push({...base, manual:di.manual, auto:di.auto, monthsSinceImport:di.ms, lastImport:di.lastImport,
-        reason: di.manual?"ทำเครื่องหมายเลิกขายเอง":("ไม่นำเข้า "+di.ms+" เดือน (เกิน "+DISC_MONTHS+")")});
+        reason: di.manual?"ทำเครื่องหมายเลิกขายเอง":("ไม่นำเข้า "+di.ms+" เดือน และไม่มียอดขาย "+DISC_SALE_MONTHS+" เดือน")});
       return;   // ไม่แนะนำให้สั่งซื้อสินค้าที่เลิกจำหน่าย
     }
 
@@ -1005,7 +1005,7 @@ function renderTable(res,best){
        <td class="num">${r.monthsSinceFirst}</td><td class="num">${fmt(r.qty)}</td>
        <td class="num" style="color:var(--amber)">${money(r.value)}</td></tr>`);
   } else if(currentTab==="discontinued"){
-    html=`<div class="note" style="margin-bottom:8px">สินค้าที่ <b>อาจเลิกจำหน่าย</b> — ถูกตัดออกจาก "ควรสั่งซื้อ" และ Popup เตือนแล้ว · 🟡 = ระบบสงสัย (ไม่นำเข้าเกิน ${DISC_MONTHS} เดือน ให้คนยืนยัน) · 🔴 = ทำเครื่องหมายเลิกขายเอง · คลิกแถวเพื่อดู/ยกเลิกเครื่องหมาย</div>`+
+    html=`<div class="note" style="margin-bottom:8px">สินค้าที่ <b>อาจเลิกจำหน่าย</b> — ถูกตัดออกจาก "ควรสั่งซื้อ" และ Popup เตือนแล้ว · 🟡 = ระบบสงสัย (ไม่นำเข้าเกิน ${DISC_MONTHS} เดือน และไม่มียอดขาย ${DISC_SALE_MONTHS} เดือนล่าสุดที่มีข้อมูล ให้คนยืนยัน) · 🔴 = ทำเครื่องหมายเลิกขายเอง · คลิกแถวเพื่อดู/ยกเลิกเครื่องหมาย</div>`+
     tableHTML(["รหัส","ชื่อสินค้า","คงเหลือ","นำเข้าล่าสุด","ไม่นำเข้า(เดือน)","มูลค่าคงเหลือ","สถานะ"],flt(res.discontinued),r=>
       `<tr data-code="${r.code}"><td>${r.code}</td><td>${r.name}</td><td class="num">${r.qty==null?'-':fmt(r.qty)}</td>
        <td>${r.lastImport?monthLabel(r.lastImport):'-'}</td><td class="num">${r.monthsSinceImport==null?'-':r.monthsSinceImport}</td>
@@ -1271,7 +1271,7 @@ function showProductDetail(code){
     html+=`<div class="gwarn">🔴 สินค้านี้ถูกทำเครื่องหมาย <b>"เลิกขาย"</b> ไว้ — ถูกตัดออกจากการแนะนำสั่งซื้อและ Popup เตือน</div>
       <button class="ghost" style="margin-top:8px" onclick="toggleDisc('${code}')">↩️ ยกเลิกเครื่องหมายเลิกขาย</button>`;
   } else if(di.auto){
-    html+=`<div class="gwarn">🟡 ระบบสงสัยว่า <b>อาจเลิกจำหน่าย</b> (ไม่นำเข้า ${di.ms} เดือน) — ตัดออกจากการแนะนำแล้ว กดปุ่มด้านล่างเพื่อ<b>ยืนยันเลิกขายถาวร</b> หรือปล่อยไว้ให้ระบบเตือน</div>
+    html+=`<div class="gwarn">🟡 ระบบสงสัยว่า <b>อาจเลิกจำหน่าย</b> (ไม่นำเข้า ${di.ms} เดือน และไม่มียอดขาย ${DISC_SALE_MONTHS} เดือน) — ตัดออกจากการแนะนำแล้ว กดปุ่มด้านล่างเพื่อ<b>ยืนยันเลิกขายถาวร</b> หรือปล่อยไว้ให้ระบบเตือน</div>
       <button class="ghost" style="margin-top:8px;border-color:#7f1d1d;color:#fca5a5" onclick="toggleDisc('${code}')">🚫 ยืนยันเลิกขาย (ตัดถาวร)</button>`;
   } else {
     html+=`<button class="ghost" style="border-color:#7f1d1d;color:#fca5a5" onclick="toggleDisc('${code}')">🚫 ทำเครื่องหมายเลิกขาย</button>
@@ -1418,9 +1418,14 @@ function deriveFromDB(){
                     vendor:primaryVendor(code),vendors:p.vs||{},history:p.h||[]};
   });
   DISC=new Set(DB.disc||[]);
+  const ms=allSalesMonths(), last=ms[ms.length-1];
+  const w=last?Array.from({length:DISC_SALE_MONTHS},(_,i)=>shiftMonth(last,-i)):[];
+  discWindow=w.length&&w.every(k=>ms.includes(k))?w:null;
 }
 
 /* ---------- สินค้าเลิกจำหน่าย ---------- */
+const DISC_SALE_MONTHS=6; // และไม่มียอดขายในกี่เดือนล่าสุดที่มีข้อมูล
+let discWindow=null;      // เดือนที่ใช้ตรวจยอดขาย (null = ข้อมูลไม่ครบ ไม่ตัดสินอัตโนมัติ)
 const DISC_MONTHS=12;   // ไม่มี PO เกินกี่เดือน = น่าจะเลิกจำหน่าย
 const NEW_MIN_MONTHS=3;      // สินค้าใหม่: ผ่านไปอย่างน้อยกี่เดือนหลังนำเข้าครั้งแรก
 const NEW_WINDOW_MONTHS=12;  // สินค้าใหม่: นำเข้าครั้งแรกภายในกี่เดือนที่ผ่านมา
@@ -1437,7 +1442,8 @@ function discInfo(code){           // {disc, manual, auto, ms, lastImport}
   const ms=monthsSinceLastPO(code);
   const keys=po&&po.byMonth?Object.keys(po.byMonth).filter(k=>k!=="unknown").sort():[];
   const lastImport=keys.length?keys[keys.length-1]:null;
-  const auto=!!(po && po.imported>0 && ms!=null && ms>DISC_MONTHS);
+  const auto=!!(po && po.imported>0 && ms!=null && ms>DISC_MONTHS
+    && discWindow && !discWindow.some(k=>store.sales[code]&&store.sales[code].byMonth[k]>0));
   return {disc:manual||auto, manual, auto, ms, lastImport};
 }
 function toggleDisc(code){
