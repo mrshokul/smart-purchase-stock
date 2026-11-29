@@ -232,9 +232,10 @@ export_purchase_2025_07.xlsx     ← PO</div>
 
   <!-- รายงานขายดีรายเดือน -->
   <div class="card">
-    <h2>🏆 รายงานสินค้าขายดีรายเดือน (Top 100 ไม่ต้องกดประมวลผล)</h2>
+    <h2>🏆 รายงานสินค้าขายดีรายเดือน + พยากรณ์ (Top 100 ไม่ต้องกดประมวลผล)</h2>
     <div class="settings">
       <div class="fld"><label>เดือนที่ต้องการดู</label><select id="mbMonth"></select></div>
+      <div class="fld"><label>% เผื่อเติบโต (เฉพาะพยากรณ์)</label><input id="mbGrowth" type="number" value="0" min="-100" max="200" style="width:110px"></div>
       <button class="ghost" id="mbShow">📊 แสดงรายงาน</button>
       <button class="ghost" id="mbExport">⬇ Export (Excel)</button>
     </div>
@@ -1031,10 +1032,52 @@ function monthlyBest(key){
     rows:all.slice(0,MB_TOP).map((c,i)=>({code:c,rank:i+1,name:store.sales[c].name,category:store.sales[c].category,
       sold:store.sales[c].byMonth[key],prev:at(c,prevKey),year:at(c,yearKey),prevRank:prevRank[c]||null,di:discInfo(c)}))};
 }
+/* พยากรณ์: เฉลี่ยเดือนเดียวกัน 3 ปีก่อน นับปีที่ขายไม่ได้เป็น 0 (เฉพาะปีที่มีไฟล์ และหลังสินค้าเริ่มขาย) */
+function isForecastMonth(k){ const ms=allSalesMonths(); return ms.length>0 && k>ms[ms.length-1]; }
+function monthlyForecast(key){
+  const have=new Set(allSalesMonths()), yrs=[1,2,3].map(i=>shiftMonth(key,-12*i)).filter(k=>have.has(k));
+  const growth=1+(+document.getElementById("mbGrowth").value||0)/100, all=[];
+  Object.keys(store.sales).forEach(c=>{
+    const s=store.sales[c], st=store.stock?store.stock[c]:null, di=discInfo(c);
+    if(isPO((st&&st.category)||s.category)) return;
+    const first=Object.keys(s.byMonth).filter(k=>s.byMonth[k]>0).sort()[0]; if(!first) return;
+    const used=yrs.filter(k=>k>=first); if(!used.length) return;
+    const vals=used.map(k=>s.byMonth[k]||0), f=vals.reduce((a,v)=>a+v,0)/used.length*growth;
+    if(f>0) all.push({code:c,name:s.name,category:s.category,forecast:f,di,stock:st?st.qty:null,
+      hist:yrs.map(k=>k>=first?(s.byMonth[k]||0):null),sold:vals.filter(v=>v>0).length,used:used.length});
+  });
+  all.sort((a,b)=>b.forecast-a.forecast);
+  return {key,yrs,count:all.length,total:all.reduce((a,x)=>a+x.forecast,0),rows:all.slice(0,MB_TOP).map((x,i)=>({...x,rank:i+1,
+    conf:x.sold>=3?"สูง":(x.sold===2?"กลาง":"ต่ำ")}))};
+}
+function showMonthlyForecast(key){
+  const r=monthlyForecast(key), area=document.getElementById("mbArea");
+  if(!r.yrs.length){ area.innerHTML=`<div class="empty">ไม่มียอดขายเดือน ${THMONTHS[+key.slice(5)]} ของ 3 ปีก่อนในคลัง จึงพยากรณ์ไม่ได้</div>`; return; }
+  const cls={"สูง":"good","กลาง":"mid","ต่ำ":"bad2"};
+  area.innerHTML=`<div class="vtotal">🔮 พยากรณ์ ${monthLabel(key)}: <b>${fmt(r.count)}</b> สินค้า รวมประมาณ <b>${fmt(r.total)}</b> หน่วย
+      <div class="note">เฉลี่ยเดือนเดียวกันของ ${r.yrs.length} ปี (${r.yrs.map(k=>k.slice(0,4)).join(", ")}) นับปีที่ขายไม่ได้เป็น 0 · ไม่รวมหมวดพีโอ · ความสม่ำเสมอ: สูง = ขายได้ครบ 3 ปี, กลาง = 2 ปี, ต่ำ = 1 ปี · เป็นค่าประมาณ ควรตรวจก่อนสั่งซื้อ</div></div>`+
+    tableHTML(["อันดับ","รหัส","ชื่อสินค้า","หมวด","พยากรณ์",...r.yrs.map(monthLabel),"ความสม่ำเสมอ","คงเหลือ","สถานะ"],r.rows,x=>
+      `<tr data-code="${x.code}" style="cursor:pointer"><td class="num">${x.rank}</td><td>${x.code}</td><td>${x.name}</td><td class="muted">${x.category}</td>
+       <td class="num" style="font-weight:700;color:var(--accent2)">${fmt(Math.ceil(x.forecast))}</td>${x.hist.map(v=>`<td class="num">${v==null?'<span class="muted">ยังไม่เริ่มขาย</span>':fmt(v)}</td>`).join("")}
+       <td><span class="pill ${cls[x.conf]}">${x.conf}</span></td><td class="num">${x.stock==null?"-":fmt(x.stock)}</td>
+       <td>${x.di.manual?'<span class="pill dead">เลิกขาย</span>':(x.di.auto?'<span class="pill stuck">อาจเลิกจำหน่าย</span>':'')}</td></tr>`);
+}
+function exportMonthlyForecast(key){
+  const r=monthlyForecast(key); if(!r.rows.length) return;
+  const ws=XLSX.utils.json_to_sheet(r.rows.map(x=>{
+    const o={อันดับ:x.rank,รหัส:x.code,ชื่อสินค้า:x.name,หมวด:x.category,พยากรณ์:Math.ceil(x.forecast)};
+    r.yrs.forEach((k,i)=>o[monthLabel(k)]=x.hist[i]==null?"":x.hist[i]);
+    return {...o,ความสม่ำเสมอ:x.conf,คงเหลือ:x.stock==null?"":x.stock,สถานะ:x.di.manual?"เลิกขาย":(x.di.auto?"อาจเลิกจำหน่าย":"")};
+  }));
+  const wb=XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb,ws,key);
+  XLSX.writeFile(wb,`พยากรณ์สินค้าขายดี_${key}.xlsx`);
+}
 function refreshMbPicker(){
   const sel=document.getElementById("mbMonth"), old=sel.value, ms=allSalesMonths().reverse();
-  sel.innerHTML=ms.map(k=>`<option value="${k}">${monthLabel(k)}</option>`).join("");
-  if(ms.length) sel.value=ms.includes(old)?old:ms[0];
+  const fc=ms.length?Array.from({length:12},(_,i)=>shiftMonth(ms[0],i+1)):[];
+  const opt=k=>`<option value="${k}">${monthLabel(k)}</option>`;
+  sel.innerHTML=`<optgroup label="ยอดขายจริง">${ms.map(opt).join("")}</optgroup><optgroup label="🔮 พยากรณ์">${fc.map(opt).join("")}</optgroup>`;
+  if(ms.length) sel.value=ms.includes(old)||fc.includes(old)?old:ms[0];
   document.getElementById("mbArea").innerHTML=ms.length?"":'<div class="empty">ยังไม่มียอดขายในคลัง</div>';
 }
 function mbDiff(cur,old){
@@ -1044,6 +1087,7 @@ function mbDiff(cur,old){
 }
 function showMonthlyBest(){
   const key=document.getElementById("mbMonth").value; if(!key) return;
+  if(isForecastMonth(key)) return showMonthlyForecast(key);
   const r=monthlyBest(key), have=new Set(allSalesMonths());
   document.getElementById("mbArea").innerHTML=
     `<div class="vtotal">${monthLabel(key)}: ขายได้ <b>${fmt(r.count)}</b> สินค้า รวม <b>${fmt(r.total)}</b> หน่วย
@@ -1056,6 +1100,7 @@ function showMonthlyBest(){
 }
 function exportMonthlyBest(){
   const key=document.getElementById("mbMonth").value; if(!key) return;
+  if(isForecastMonth(key)) return exportMonthlyForecast(key);
   const r=monthlyBest(key), v=n=>n==null?"":n;
   const ws=XLSX.utils.json_to_sheet(r.rows.map(x=>({อันดับ:x.rank,รหัส:x.code,ชื่อสินค้า:x.name,หมวด:x.category,ขายได้:x.sold,
     [monthLabel(r.prevKey)]:v(x.prev),[monthLabel(r.yearKey)]:v(x.year),อันดับเดือนก่อน:v(x.prevRank),
